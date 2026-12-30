@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hand-Controlled Harmonium & Guitar</title>
+
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 24px;
+      background: #17191f;
+      color: #f5f5f5;
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      text-align: center;
+    }
+
+    main {
+      max-width: 800px;
+      margin: auto;
+    }
+
+    h1 { margin-bottom: 8px; }
+
+    p {
+      color: #c8cbd4;
+      line-height: 1.5;
+    }
+
+    button, select {
+      border: 0;
+      border-radius: 8px;
+      padding: 12px 20px;
+      margin: 6px;
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    #start { background: #ffbf59; color: #17191f; }
+    #stop { background: #dedede; color: #17191f; }
+    #instrument { background: #2c303a; color: #f5f5f5; border: 1px solid #ffbf59; }
+    button:disabled { opacity: 0.5; cursor: default; }
+
+    #status {
+      min-height: 24px;
+      color: #ffdb9b;
+    }
+
+    .camera {
+      position: relative;
+      width: 100%;
+      max-width: 720px;
+      margin: 16px auto 0;
+      overflow: hidden;
+      border-radius: 12px;
+      background: #000;
+      aspect-ratio: 4 / 3;
+    }
+
+    video, canvas {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      inset: 0;
+    }
+
+    video {
+      object-fit: fill;
+      transform: scaleX(-1);
+    }
+
+    canvas { pointer-events: none; }
+
+    .keyboard {
+      display: flex;
+      width: 100%;
+      max-width: 720px;
+      margin: 0 auto;
+      gap: 3px;
+    }
+
+    .key {
+      flex: 1;
+      height: 100px;
+      padding-top: 58px;
+      color: #222;
+      background: #f5f1e8;
+      border-radius: 0 0 7px 7px;
+      font-weight: bold;
+    }
+
+    .key.selected { background: #ffe3a3; }
+    .key.playing { background: #ffa83b; }
+  </style>
+</head>
+
+<body>
+  <main>
+    <h1>Virtual Harmonium & Guitar</h1>
+    <p>
+      Move your index finger left or right to select a note.
+      Pinch your thumb and index finger to play; open them to stop.
+    </p>
+
+    <button id="start">Start camera and sound</button>
+    <button id="stop" disabled>Stop</button>
+    <select id="instrument">
+      <option value="harmonium">Harmonium</option>
+      <option value="guitar">Guitar</option>
+    </select>
+
+    <p id="status">Ready to start.</p>
+
+    <div class="camera">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="overlay" width="720" height="540"></canvas>
+    </div>
+
+    <div class="keyboard" id="keyboard"></div>
+
+    <p>
+      Tip: Keep your whole hand visible and play in a well-lit room.
+      The camera view is mirrored like a selfie.
+    </p>
+  </main>
+
+  <script type="module">
+    import {
+      HandLandmarker,
+      FilesetResolver
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+
+    const notes = [
+      { name: "C / Sa", frequency: 261.63 },
+      { name: "D / Re", frequency: 293.66 },
+      { name: "E / Ga", frequency: 329.63 },
+      { name: "F / Ma", frequency: 349.23 },
+      { name: "G / Pa", frequency: 392.00 },
+      { name: "A / Dha", frequency: 440.00 },
+      { name: "B / Ni", frequency: 493.88 },
+      { name: "C5 / Sa", frequency: 523.25 }
+    ];
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("overlay");
+    const ctx = canvas.getContext("2d");
+    const keyboard = document.getElementById("keyboard");
+    const status = document.getElementById("status");
+    const startButton = document.getElementById("start");
+    const stopButton = document.getElementById("stop");
+    const instrumentSelect = document.getElementById("instrument");
+
+    const keyElements = notes.map(note => {
+      const key = document.createElement("div");
+      key.className = "key";
+      key.textContent = note.name;
+      keyboard.appendChild(key);
+      return key;
+    });
+
+    let landmarker;
+    let stream;
+    let audio;
+    let voice;
+    let running = false;
+    let frameId;
+    let lastVideoTime = -1;
+    let pinching = false;
+    let selectedNote = -1;
+    let playingNote = -1;
+
+    function distance(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    function updateKeys() {
+      keyElements.forEach((key, index) => {
+        key.classList.toggle("selected", index === selectedNote);
+        key.classList.toggle("playing", index === playingNote);
+      });
+    }
+
+    function stopNote() {
+      if (!voice) return;
+
+      const oldVoice = voice;
+      voice = null;
+      playingNote = -1;
+
+      const now = audio.currentTime;
+      oldVoice.gain.gain.cancelScheduledValues(now);
+      oldVoice.gain.gain.setTargetAtTime(0, now, 0.025);
+      oldVoice.oscillators.forEach(osc => {
+        try { osc.stop(now + 0.2); } catch {}
+      });
+      updateKeys();
+    }
+
+    function playNote(index) {
+      if (playingNote === index && voice) return;
+
+      stopNote();
+
+      const now = audio.currentTime;
+      const gain = audio.createGain();
+      const filter = audio.createBiquadFilter();
+      const isGuitar = instrumentSelect.value === "guitar";
+
+      filter.type = "lowpass";
+      gain.connect(filter);
+      filter.connect(audio.destination);
+
+      let oscillators;
+
+      if (isGuitar) {
+        // Plucked guitar: sharp attack, natural decay, warm string filter sweep
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.28, now + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 1.4);
+
+        filter.frequency.setValueAtTime(3200, now);
+        filter.frequency.exponentialRampToValueAtTime(600, now + 0.9);
+
+        oscillators = [0, 0.5].map((detune, i) => {
+          const osc = audio.createOscillator();
+          osc.type = i === 0 ? "triangle" : "sawtooth";
+          osc.frequency.value = notes[index].frequency;
+          osc.detune.value = detune;
+          osc.connect(gain);
+          osc.start(now);
+          osc.stop(now + 1.5);
+          return osc;
+        });
+      } else {
+        // Sustained harmonium reed tone
+        gain.gain.setValueAtTime(0, now);
+        gain.gain.setTargetAtTime(0.13, now, 0.025);
+        filter.frequency.value = 1800;
+
+        oscillators = [-4, 4].map(detune => {
+          const osc = audio.createOscillator();
+          osc.type = "sawtooth";
+          osc.frequency.value = notes[index].frequency;
+          osc.detune.value = detune;
+          osc.connect(gain);
+          osc.start(now);
+          return osc;
+        });
+      }
+
+      voice = { gain, oscillators };
+      playingNote = index;
+      updateKeys();
+    }
+
+    function drawOverlay(hand) {
+      const width = canvas.width;
+      const height = canvas.height;
+
+      ctx.clearRect(0, 0, width, height);
+
+      // Show vertical note-selection zones (now 8 zones: Sa to Sa).
+      ctx.strokeStyle = "rgba(255,255,255,0.35)";
+      ctx.lineWidth = 1;
+      for (let i = 1; i < notes.length; i++) {
+        const x = (i / notes.length) * width;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+      }
+
+      if (!hand) return;
+
+      // Mirror landmark positions to match the displayed camera.
+      for (const landmark of hand) {
+        ctx.beginPath();
+        ctx.arc(
+          (1 - landmark.x) * width,
+          landmark.y * height,
+          4,
+          0,
+          Math.PI * 2
+        );
+        ctx.fillStyle = "#65ffb2";
+        ctx.fill();
+      }
+
+      const indexTip = hand[8];
+      ctx.beginPath();
+      ctx.arc(
+        (1 - indexTip.x) * width,
+        indexTip.y * height,
+        10,
+        0,
+        Math.PI * 2
+      );
+      ctx.strokeStyle = "#ffbf59";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+
+    function render() {
+      if (!running) return;
+
+      if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+        lastVideoTime = video.currentTime;
+
+        try {
+          const result = landmarker.detectForVideo(video, performance.now());
+          const hand = result.landmarks?.[0];
+
+          drawOverlay(hand);
+
+          if (hand) {
+            const thumbTip = hand[4];
+            const indexTip = hand[8];
+
+            // Scale pinch distance relative to the width of the palm.
+            const palmWidth = Math.max(distance(hand[5], hand[17]), 0.001);
+            const pinchRatio = distance(thumbTip, indexTip) / palmWidth;
+
+            // Separate thresholds reduce flickering near the boundary.
+            if (!pinching && pinchRatio < 0.38) pinching = true;
+            if (pinching && pinchRatio > 0.55) pinching = false;
+
+            const mirroredX = Math.min(
+              0.999,
+              Math.max(0, 1 - indexTip.x)
+            );
+
+            selectedNote = Math.floor(mirroredX * notes.length);
+
+            if (pinching) {
+              playNote(selectedNote);
+              status.textContent = `Playing ${notes[selectedNote].name} (${instrumentSelect.value})`;
+            } else {
+              stopNote();
+              status.textContent = `Selected ${notes[selectedNote].name} — pinch to play`;
+            }
+          } else {
+            pinching = false;
+            selectedNote = -1;
+            stopNote();
+            status.textContent = "Show one hand to the camera.";
+          }
+
+          updateKeys();
+        } catch (error) {
+          console.error(error);
+          status.textContent = "Tracking stopped: " + error.message;
+          stopEverything(false);
+          return;
+        }
+      }
+
+      frameId = requestAnimationFrame(render);
+    }
+
+    function stopEverything(resetStatus = true) {
+      running = false;
+      cancelAnimationFrame(frameId);
+      stopNote();
+
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+        stream = null;
+      }
+
+      video.srcObject = null;
+      pinching = false;
+      selectedNote = -1;
+      playingNote = -1;
+      lastVideoTime = -1;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      updateKeys();
+
+      startButton.disabled = false;
+      stopButton.disabled = true;
+
+      if (resetStatus) status.textContent = "Stopped.";
+    }
+
+    startButton.addEventListener("click", async () => {
+      startButton.disabled = true;
+      status.textContent = "Loading hand tracking and starting camera...";
+
+      try {
+        if (!audio) {
+          audio = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        await audio.resume();
+
+        if (!landmarker) {
+          const vision = await FilesetResolver.forVisionTasks(
+            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+          );
+
+          landmarker = await HandLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath:
+                "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+            },
+            runningMode: "VIDEO",
+            numHands: 1
+          });
+        }
+
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: 640, height: 480 },
+          audio: false
+        });
+
+        video.srcObject = stream;
+        await video.play();
+
+        running = true;
+        stopButton.disabled = false;
+        status.textContent = "Show one hand to the camera.";
+        render();
+      } catch (error) {
+        console.error(error);
+        stopEverything(false);
+        status.textContent = "Could not start: " + error.message;
+      }
+    });
+
+    stopButton.addEventListener("click", () => stopEverything());
+  </script>
+</body>
+</html>
+
